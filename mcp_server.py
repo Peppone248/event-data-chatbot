@@ -1,8 +1,16 @@
-from mcp.server.fastmcp import FastMCP
+import io
+
+import matplotlib
+import pandas as pd
+from mcp.server.fastmcp import FastMCP, Image
 from mcp.server.fastmcp.prompts import base
 from pydantic import Field
 
 from core.statsbomb import StatsBomb
+
+# Non-interactive backend: the server process has no display.
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402 — must come after use()
 
 sb = StatsBomb()
 mcp = FastMCP("FootballEventsMCP", log_level="ERROR")
@@ -63,6 +71,77 @@ QUERY_DESCRIPTION = (
 @mcp.tool(name="query", description=QUERY_DESCRIPTION)
 def query(sql: str = Field(description="A single read-only SQL SELECT statement.")):
     return sb.query(sql)
+
+
+VIZ_DESCRIPTION = (
+    "Generate a StatsBomb pitch visualization and return a PNG image. "
+    "Runs the supplied SQL query against the database, then renders the "
+    "chosen chart type with mplsoccer.\n"
+    "\n"
+    "chart_type must be one of:\n"
+    "\n"
+    "  shot_map\n"
+    "    Required columns : location_x, location_y\n"
+    "    Optional columns : shot_outcome, shot_statsbomb_xg, team, player\n"
+    "    Example SQL      : SELECT location_x, location_y, shot_outcome,\n"
+    "                         shot_statsbomb_xg, team, player\n"
+    "                       FROM events\n"
+    "                       WHERE match_id = 3788741 AND type = 'Shot'\n"
+    "\n"
+    "  pass_network\n"
+    "    Required columns : player, location_x, location_y\n"
+    "    Optional columns : pass_recipient, team\n"
+    "    Example SQL      : SELECT player, pass_recipient,\n"
+    "                         location_x, location_y, team\n"
+    "                       FROM events\n"
+    "                       WHERE match_id = 3788741 AND type = 'Pass'\n"
+    "                         AND period = 1 AND team LIKE '%Barcelona%'\n"
+    "\n"
+    "  heatmap\n"
+    "    Required columns : location_x, location_y\n"
+    "    Optional columns : team, type (used in the chart title only)\n"
+    "    Example SQL      : SELECT location_x, location_y, team, type\n"
+    "                       FROM events\n"
+    "                       WHERE match_id = 3788741\n"
+    "                         AND team LIKE '%Barcelona%'\n"
+    "                         AND type = 'Pressure'\n"
+    "\n"
+    "Select only the columns listed — no extra columns needed. "
+    "Results are capped at 1000 rows; use WHERE to stay within the cap."
+)
+
+
+@mcp.tool(name="visualize", description=VIZ_DESCRIPTION)
+def visualize(
+    sql: str = Field(
+        description="SQL SELECT returning exactly the columns required for the chosen chart_type."
+    ),
+    chart_type: str = Field(
+        description="One of: shot_map, pass_network, heatmap",
+    ),
+) -> Image:
+    from core.viz import heatmap, pass_network, shot_map
+
+    chart_fns = {
+        "shot_map": shot_map,
+        "pass_network": pass_network,
+        "heatmap": heatmap,
+    }
+    if chart_type not in chart_fns:
+        raise ValueError(
+            f"Unknown chart_type '{chart_type}'. Choose from: {', '.join(chart_fns)}"
+        )
+
+    result = sb.query(sql)
+    df = pd.DataFrame(result["rows"])
+
+    fig = chart_fns[chart_type](df)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    buf.seek(0)
+
+    return Image(data=buf.read(), format="png")
 
 
 @mcp.prompt(

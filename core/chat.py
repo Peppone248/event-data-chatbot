@@ -1,3 +1,5 @@
+from typing import Any
+
 from anthropic.types import MessageParam
 
 from core.claude import Claude
@@ -18,6 +20,9 @@ class Chat:
         self.messages: list[MessageParam] = []
         self.show_usage = show_usage
         self.show_query = show_query
+        # Cached on first run() call — tools don't change during a session.
+        self._tools: list[dict[str, Any]] | None = None
+        self._tool_client_map: dict[str, MCPClient] | None = None
 
     async def _process_query(self, query: str):
         self.messages.append({"role": "user", "content": query})
@@ -29,12 +34,17 @@ class Chat:
         final_text_response = ""
         self.last_usage = {"input_tokens": 0, "output_tokens": 0}
 
+        # Build the tool list and dispatch map once, reuse for every subsequent turn.
+        if self._tools is None:
+            self._tools = await ToolManager.get_all_tools(self.clients)
+            self._tool_client_map = await ToolManager.build_client_map(self.clients)
+
         await self._process_query(query)
 
         while True:
             response = self.claude_service.chat(
                 messages=self.messages,
-                tools=await ToolManager.get_all_tools(self.clients),
+                tools=self._tools,
             )
 
             in_tok = response.usage.input_tokens
@@ -49,7 +59,8 @@ class Chat:
             if response.stop_reason == "tool_use":
                 print(self.claude_service.text_from_message(response))
                 tool_result_parts = await ToolManager.execute_tool_requests(
-                    self.clients, response, show_query=self.show_query
+                    self.clients, response, show_query=self.show_query,
+                    tool_client_map=self._tool_client_map,
                 )
 
                 self.claude_service.add_user_message(self.messages, tool_result_parts)
